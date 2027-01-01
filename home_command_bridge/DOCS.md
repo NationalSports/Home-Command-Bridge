@@ -157,5 +157,9 @@ provider's Home Assistant service contract safely.
 - **Waiting for approval:** leave the app running and confirm Jarvis in
   Home Command.
 - **Offline in Home Command:** check this app's Log tab and confirm Home Assistant
-  and the host both have internet access.
+  and the host both have internet access. Turn on **Start on boot** and
+  **Watchdog** on the Info tab so the app comes back after a power cut or crash.
+  A log line `State relay interrupted: Assistant exposure is outside the approved
+  entity snapshot` means a renamed or removed Alexa device; restarting the app
+  clears it, and Residence no longer rejects these updates.
 - **Pairing code expired:** create a new code; codes expire after ten minutes.

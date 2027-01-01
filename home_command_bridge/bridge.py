@@ -33,15 +33,22 @@ from camera_policy import (
     safe_camera_entity_id,
     validate_camera_snapshot,
 )
+from live_line import listen, live_line
+from relay_policy import exposure_for_snapshot
 
-VERSION = "0.5.0"
+VERSION = "0.7.0"
 OPTIONS_PATH = Path("/data/options.json")
 CREDENTIALS_PATH = Path("/data/home-command-credentials.json")
 CORE_REST_URL = "http://supervisor/core/api/"
 CORE_WEBSOCKET_URL = "ws://supervisor/core/websocket"
 PAIRING_POLL_SECONDS = 1.5
 COMMAND_POLL_SECONDS = 1.5
-STATE_FLUSH_SECONDS = 1.0
+# Lets changes that belong together go in one update, and keeps updates this far apart.
+STATE_SETTLE_SECONDS = 0.2
+STATE_MIN_INTERVAL_SECONDS = 1.0
+# How long a command may wait for Home Assistant to come back. Later, nobody expects it any more.
+COMMAND_PATIENCE_SECONDS = 20.0
+LIVE_RETRY_MAX_SECONDS = 60.0
 HEARTBEAT_SECONDS = 20.0
 MAX_ATTRIBUTE_BYTES = 32_768
 MAX_SNAPSHOT_BYTES = 1_500_000
@@ -188,11 +195,12 @@ class HomeAssistantSocket:
         self.socket: aiohttp.ClientWebSocketResponse | None = None
         self.next_id = 1
         self.pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
-        self.events: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        # None says that the connection is gone.
+        self.events: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         self.reader_task: asyncio.Task[None] | None = None
 
     async def connect(self) -> None:
-        self.socket = await self.session.ws_connect(CORE_WEBSOCKET_URL, heartbeat=30)
+        self.socket = await self.session.ws_connect(CORE_WEBSOCKET_URL, heartbeat=10)
         hello = await self.socket.receive_json()
         if hello.get("type") != "auth_required":
             raise RuntimeError("Unexpected Home Assistant authentication greeting.")
@@ -224,6 +232,7 @@ class HomeAssistantSocket:
                 if not future.done():
                     future.set_exception(error)
             self.pending.clear()
+            self.events.put_nowait(None)
 
     async def command(self, payload: dict[str, Any], timeout: float = 30) -> Any:
         if not self.socket or self.socket.closed:
@@ -244,7 +253,7 @@ class HomeAssistantSocket:
             await self.socket.close()
         if self.reader_task:
             self.reader_task.cancel()
-            with suppress(asyncio.CancelledError):
+            with suppress(asyncio.CancelledError, Exception):
                 await self.reader_task
 
 
@@ -294,6 +303,8 @@ class HomeCommandBridge:
         self.dirty = asyncio.Event()
         self.stopping = asyncio.Event()
         self.ha_connected = asyncio.Event()
+        self.live: dict[str, str] | None = None
+        self.look_now = asyncio.Event()
         self.state_sequence = int(self.credentials.get("stateSequence") or 0)
         saved_outcomes = self.credentials.get("commandOutcomes") or {}
         self.command_outcomes: dict[str, dict[str, str]] = (
@@ -649,6 +660,8 @@ class HomeCommandBridge:
 
                 while not self.stopping.is_set():
                     payload = await self.ha.events.get()
+                    if payload is None:
+                        raise RuntimeError("the connection closed")
                     event = payload.get("event") or {}
                     event_type = str(event.get("event_type") or "")
                     if event_type in REGISTRY_EVENT_TYPES:
@@ -700,7 +713,8 @@ class HomeCommandBridge:
                 timeout = max(0.1, HEARTBEAT_SECONDS - (asyncio.get_running_loop().time() - last_sent))
                 try:
                     await asyncio.wait_for(self.dirty.wait(), timeout=timeout)
-                    await asyncio.sleep(STATE_FLUSH_SECONDS)
+                    since_last = asyncio.get_running_loop().time() - last_sent
+                    await asyncio.sleep(max(STATE_SETTLE_SECONDS, STATE_MIN_INTERVAL_SECONDS - since_last))
                 except asyncio.TimeoutError:
                     pass
                 if not self.ha_connected.is_set():
@@ -709,6 +723,7 @@ class HomeCommandBridge:
                 self.dirty.clear()
                 self.state_sequence += 1
                 self.save_credentials()
+                entities = self.snapshot_entities()
                 await self.request_json(
                     "POST",
                     "/api/bridge/relay/state",
@@ -716,9 +731,9 @@ class HomeCommandBridge:
                     payload={
                         "homeId": self.credentials["homeId"],
                         "sequence": self.state_sequence,
-                        "entities": self.snapshot_entities(),
+                        "entities": entities,
                         "registry": self.snapshot_registry(),
-                        "exposure": self.exposure,
+                        "exposure": exposure_for_snapshot(self.exposure, entities),
                         "integrationHealth": self.snapshot_integration_health(),
                         "capturedAt": datetime.now(timezone.utc).isoformat(),
                     },
@@ -805,7 +820,17 @@ class HomeCommandBridge:
             self.last_blink_trigger_at = loop.time()
             self.log.info("Requested a fresh image for approved Blink camera %s.", entity_id)
 
-    async def execute_command(self, command: dict[str, Any]) -> None:
+    async def wait_for_home_assistant(self, received_at: float) -> None:
+        """Waits out a short restart. A tap from minutes ago must not open a door now."""
+        if self.ha_connected.is_set():
+            return
+        left = received_at + COMMAND_PATIENCE_SECONDS - asyncio.get_running_loop().time()
+        try:
+            await asyncio.wait_for(self.ha_connected.wait(), max(0.0, left))
+        except asyncio.TimeoutError:
+            raise RuntimeError("Home Assistant is not answering. Try again in a minute.") from None
+
+    async def execute_command(self, command: dict[str, Any], received_at: float) -> None:
         command_id = str(command.get("id") or "")
         if not command_id:
             return
@@ -815,7 +840,7 @@ class HomeCommandBridge:
             return
         outcome = {"status": "failed", "error": "Command did not complete."}
         try:
-            await self.ha_connected.wait()
+            await self.wait_for_home_assistant(received_at)
             if not self.ha:
                 raise RuntimeError("Home Assistant is unavailable.")
             if command.get("kind") == "expose_entities":
@@ -888,16 +913,53 @@ class HomeCommandBridge:
         while not self.stopping.is_set():
             try:
                 query = f"/api/bridge/relay/commands?homeId={self.credentials['homeId']}"
+                # Cleared before asking, so that a signal during the answer isn't lost.
+                self.look_now.clear()
                 payload = await self.request_json("GET", query, headers=self.relay_headers())
+                received_at = asyncio.get_running_loop().time()
+                self.live = live_line(payload.get("live"))
                 for command in payload.get("commands") or []:
                     if isinstance(command, dict):
-                        await self.execute_command(command)
-                await asyncio.sleep(COMMAND_POLL_SECONDS)
+                        await self.execute_command(command, received_at)
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.look_now.wait(), COMMAND_POLL_SECONDS)
             except asyncio.CancelledError:
                 raise
             except Exception as error:
                 self.log.warning("Command relay interrupted: %s", error)
                 await asyncio.sleep(3)
+
+    async def live_loop(self) -> None:
+        """Keeps the line for instant signals open. Commands still arrive without it, only later."""
+        delay = 1.0
+        while not self.stopping.is_set():
+            line = self.live
+            if not line or not self.http:
+                await asyncio.sleep(1)
+                continue
+            heard = False
+
+            def on_signal() -> None:
+                nonlocal heard
+                if not heard:
+                    self.log.info("Instant signal connected.")
+                heard = True
+                self.look_now.set()
+
+            try:
+                await listen(self.http, line, on_signal)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                if heard:
+                    delay = 1.0
+                self.log.info(
+                    "Instant signal lost (%s); trying again in %.0fs.",
+                    str(error) or type(error).__name__,
+                    delay,
+                )
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, LIVE_RETRY_MAX_SECONDS)
 
     async def run(self) -> None:
         if not self.supervisor_token:
@@ -911,6 +973,7 @@ class HomeCommandBridge:
                 asyncio.create_task(self.integration_health_loop(), name="integration-health"),
                 asyncio.create_task(self.state_loop(), name="state-relay"),
                 asyncio.create_task(self.command_loop(), name="command-relay"),
+                asyncio.create_task(self.live_loop(), name="live-line"),
             ]
             await self.stopping.wait()
             for task in tasks:

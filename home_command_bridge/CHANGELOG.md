@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.7.0
+
+- Reconnect by itself after Home Assistant restarts or drops the connection. Before,
+  the bridge kept sending old states as if all was well, and commands failed until
+  it was restarted.
+- Hear about a command at once through an instant signal, instead of only by asking
+  every 1.5 seconds. The asking goes on as a backup.
+- Report a change after 0.2 seconds instead of 1 second, at most once a second.
+- A command that Home Assistant can't take within 20 seconds fails, instead of
+  running whenever Home Assistant is back.
+
+## 0.6.1
+
+- Send Alexa exposure only for entities in the same state update. A renamed or
+  removed Alexa-exposed entity no longer gets every heartbeat rejected, which
+  made the bridge show as offline until it was restarted.
+
+## 0.6.0
+
+- Sync `water_heater`, `valve`, `fan`, and `person` by default, for pool and spa heaters, valve actuators, variable-speed pumps, and household presence. Existing installs: add these under Configuration → sync_domains.
+
 ## 0.5.0
 
 - Add an optional exact camera-entity allowlist and an authenticated snapshot
